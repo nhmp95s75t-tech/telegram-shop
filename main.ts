@@ -1,553 +1,646 @@
-// Nova Play — single-file Deno Telegram Mini App demo
-// Run: deno run --allow-net --allow-env --unstable-kv nova_play_demo.ts
-//
-// ENV:
-// BOT_TOKEN=123456:ABC...          Telegram bot token (for Mini App initData verification)
-// ADMIN_KEY=change-me             Secret key for admin panel/API
-// DEMO_MODE=true                 true = demo top-ups; false = disables mock top-up
-//
-// IMPORTANT:
-// - Telegram Stars purchased through a bot are not implemented here as a cash-out gambling flow.
-// - This demo separates PAID CREDITS (non-withdrawable) from PRIZE POINTS.
-// - Prize requests are manual admin requests only. There is NO automatic transfer of money/Telegram Stars.
+// NovaPlay — Telegram Mini App backend (Deno 2 + Deno KV)
+// Safe game economy: K Coins/Gems/etc. are internal and cannot be redeemed for Stars or money.
+
+const BOT_TOKEN = Deno.env.get("BOT_TOKEN") ?? "";
+const ADMIN_IDS = new Set(
+  (Deno.env.get("ADMIN_TELEGRAM_IDS") ?? "")
+    .split(",")
+    .map((x) => Number(x.trim()))
+    .filter(Number.isFinite),
+);
+const WEBHOOK_SECRET = Deno.env.get("TELEGRAM_WEBHOOK_SECRET") ?? "change-me-please";
+const SUPPORT_USERNAME = (Deno.env.get("SUPPORT_USERNAME") ?? "").replace(/^@/, "");
+const DEMO_MODE = Deno.env.get("DEMO_MODE") === "1";
+const MAX_AUTH_AGE_SECONDS = 24 * 60 * 60;
 
 const kv = await Deno.openKv();
 
-const BOT_TOKEN = Deno.env.get("BOT_TOKEN") ?? "";
-const ADMIN_KEY = Deno.env.get("ADMIN_KEY") ?? "change-me";
-const DEMO_MODE = (Deno.env.get("DEMO_MODE") ?? "true") === "true";
+const plans = {
+  "vip-2h": { title: "Nova VIP — 2 часа", stars: 50, seconds: 2 * 60 * 60 },
+  "vip-3h": { title: "Nova VIP — 3 часа", stars: 70, seconds: 3 * 60 * 60 },
+  "vip-24h": { title: "Nova VIP — 24 часа", stars: 150, seconds: 24 * 60 * 60 },
+  "vip-30d": { title: "Nova VIP — 30 дней", stars: 250, seconds: 30 * 24 * 60 * 60 },
+} as const;
 
-type User = {
+type PlanId = keyof typeof plans;
+
+type AppUser = {
   id: number;
-  username?: string;
-  firstName?: string;
-  paidCredits: number;
-  prizePoints: number;
+  username: string;
+  firstName: string;
+  lastName: string;
+  photoUrl: string;
+  balanceK: number;
+  gems: number;
+  energy: number;
+  blackCoins: number;
+  tokens: number;
   xp: number;
   level: number;
-  createdAt: string;
-  lastSeenAt: string;
+  accessUntil: number;
+  createdAt: number;
+  lastSeen: number;
+  lastDaily: number;
+  banned: boolean;
 };
 
-type PrizeRequest = {
+type GameRequest = {
   id: string;
   userId: number;
-  username?: string;
+  username: string;
   amount: number;
-  destination: string;
-  status: "pending" | "approved" | "rejected" | "paid-demo";
-  createdAt: string;
-  updatedAt: string;
-  adminNote?: string;
+  comment: string;
+  status: "pending" | "completed" | "rejected";
+  createdAt: number;
+  updatedAt: number;
 };
 
-function json(data: unknown, status = 200) {
+type AuthResult = {
+  user: { id: number; username?: string; first_name?: string; last_name?: string; photo_url?: string };
+  isAdmin: boolean;
+};
+
+const encoder = new TextEncoder();
+
+function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
-      "access-control-allow-origin": "*",
-      "access-control-allow-headers": "content-type,x-admin-key,x-telegram-init-data",
-      "access-control-allow-methods": "GET,POST,OPTIONS",
     },
   });
 }
 
-function html(body: string) {
-  return new Response(body, {
-    headers: {
-      "content-type": "text/html; charset=utf-8",
-      "cache-control": "no-store",
-    },
-  });
+function contentType(path: string) {
+  if (path.endsWith(".css")) return "text/css; charset=utf-8";
+  if (path.endsWith(".js")) return "application/javascript; charset=utf-8";
+  if (path.endsWith(".html")) return "text/html; charset=utf-8";
+  return "text/plain; charset=utf-8";
 }
 
-function b64(bytes: Uint8Array) {
-  let s = "";
-  for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s);
+async function serveStatic(relative: string): Promise<Response> {
+  try {
+    const fileUrl = new URL(relative, import.meta.url);
+    const res = await fetch(fileUrl);
+    if (!res.ok) return new Response("Not found", { status: 404 });
+    return new Response(res.body, {
+      headers: {
+        "content-type": contentType(relative),
+        "cache-control": relative.endsWith(".html") ? "no-store" : "public, max-age=300",
+      },
+    });
+  } catch {
+    return new Response("Not found", { status: 404 });
+  }
 }
 
-async function hmacSha256(key: Uint8Array, data: string) {
-  const cryptoKey = await crypto.subtle.importKey(
+async function hmacSha256(keyBytes: Uint8Array, data: string): Promise<Uint8Array> {
+  const key = await crypto.subtle.importKey(
     "raw",
-    key,
+    keyBytes,
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],
   );
-  return new Uint8Array(await crypto.subtle.sign("HMAC", cryptoKey, new TextEncoder().encode(data)));
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(data)));
 }
 
-function hex(bytes: Uint8Array) {
-  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+function bytesToHex(bytes: Uint8Array) {
+  return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// Telegram Mini App initData validation:
-// secret_key = HMAC_SHA256("WebAppData", bot_token)
-// hash = HMAC_SHA256(secret_key, data_check_string)
-async function verifyTelegramInitData(initData: string) {
-  if (!BOT_TOKEN) return { ok: false as const, error: "BOT_TOKEN is not configured" };
-  const p = new URLSearchParams(initData);
-  const receivedHash = p.get("hash") ?? "";
-  if (!receivedHash) return { ok: false as const, error: "Missing hash" };
-
-  p.delete("hash");
-  const pairs: string[] = [];
-  for (const [k, v] of [...p.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    pairs.push(`${k}=${v}`);
-  }
-  const dataCheckString = pairs.join("\n");
-
-  const secret = await hmacSha256(new TextEncoder().encode("WebAppData"), BOT_TOKEN);
-  const computed = hex(await hmacSha256(secret, dataCheckString));
-
-  if (computed !== receivedHash.toLowerCase()) {
-    return { ok: false as const, error: "Invalid Telegram signature" };
-  }
-
-  const authDate = Number(p.get("auth_date") ?? "0");
-  if (!Number.isFinite(authDate) || Math.abs(Date.now() / 1000 - authDate) > 86400) {
-    return { ok: false as const, error: "Expired initData" };
-  }
-
-  let user: any = null;
-  try {
-    user = JSON.parse(p.get("user") ?? "null");
-  } catch {
-    return { ok: false as const, error: "Invalid user payload" };
-  }
-  if (!user?.id) return { ok: false as const, error: "No Telegram user" };
-
-  return { ok: true as const, user };
+function timingSafeEqual(a: string, b: string) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
 }
 
-async function getSession(req: Request) {
-  const initData = req.headers.get("x-telegram-init-data") ?? "";
-  if (DEMO_MODE && !initData) {
+async function verifyTelegramInitData(initData: string): Promise<AuthResult | null> {
+  if (DEMO_MODE && initData === "demo") {
     return {
-      ok: true as const,
-      user: { id: 999000111, username: "demo_player", first_name: "Demo" },
-      demo: true,
+      user: { id: 999000111, username: "demo_novaplay", first_name: "Demo" },
+      isAdmin: true,
     };
   }
-  const verified = await verifyTelegramInitData(initData);
-  if (!verified.ok) return verified;
-  return { ...verified, demo: false };
+  if (!BOT_TOKEN || !initData) return null;
+
+  const params = new URLSearchParams(initData);
+  const receivedHash = params.get("hash") ?? "";
+  const authDate = Number(params.get("auth_date") ?? 0);
+  if (!receivedHash || !authDate) return null;
+
+  const now = Math.floor(Date.now() / 1000);
+  if (Math.abs(now - authDate) > MAX_AUTH_AGE_SECONDS) return null;
+
+  params.delete("hash");
+  params.delete("signature");
+  const dataCheckString = [...params.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, value]) => `${key}=${value}`)
+    .join("\n");
+
+  // Telegram Mini Apps validation:
+  // secret_key = HMAC_SHA256(key="WebAppData", message=bot_token)
+  // hash       = HMAC_SHA256(key=secret_key, message=data_check_string)
+  const secretKey = await hmacSha256(encoder.encode("WebAppData"), BOT_TOKEN);
+  const calculatedHash = bytesToHex(await hmacSha256(secretKey, dataCheckString));
+  if (!timingSafeEqual(calculatedHash, receivedHash)) return null;
+
+  try {
+    const rawUser = params.get("user");
+    if (!rawUser) return null;
+    const user = JSON.parse(rawUser);
+    if (!user?.id) return null;
+    return { user, isAdmin: ADMIN_IDS.has(Number(user.id)) };
+  } catch {
+    return null;
+  }
 }
 
-async function getOrCreateUser(tg: any): Promise<User> {
-  const key = ["users", Number(tg.id)];
-  const existing = await kv.get<User>(key);
-  const now = new Date().toISOString();
+async function authFromRequest(req: Request): Promise<AuthResult | null> {
+  const initData = req.headers.get("x-telegram-init-data") ?? "";
+  return await verifyTelegramInitData(initData);
+}
 
-  if (existing.value) {
-    const updated: User = {
-      ...existing.value,
-      username: tg.username ?? existing.value.username,
-      firstName: tg.first_name ?? existing.value.firstName,
-      lastSeenAt: now,
+function publicUser(u: AppUser, isAdmin = false) {
+  return {
+    ...u,
+    isAdmin,
+    accessActive: u.accessUntil > Date.now(),
+  };
+}
+
+async function getOrCreateUser(auth: AuthResult): Promise<AppUser> {
+  const id = Number(auth.user.id);
+  const key = ["user", id] as const;
+  const found = await kv.get<AppUser>(key);
+  const now = Date.now();
+  if (found.value) {
+    const updated: AppUser = {
+      ...found.value,
+      username: auth.user.username ?? found.value.username,
+      firstName: auth.user.first_name ?? found.value.firstName,
+      lastName: auth.user.last_name ?? found.value.lastName,
+      photoUrl: auth.user.photo_url ?? found.value.photoUrl,
+      lastSeen: now,
     };
     await kv.set(key, updated);
     return updated;
   }
 
-  const user: User = {
-    id: Number(tg.id),
-    username: tg.username,
-    firstName: tg.first_name,
-    paidCredits: 0,
-    prizePoints: 1000, // welcome bonus
+  const created: AppUser = {
+    id,
+    username: auth.user.username ?? "",
+    firstName: auth.user.first_name ?? "Игрок",
+    lastName: auth.user.last_name ?? "",
+    photoUrl: auth.user.photo_url ?? "",
+    balanceK: 2500,
+    gems: 25,
+    energy: 10,
+    blackCoins: 0,
+    tokens: 0,
     xp: 0,
     level: 1,
+    accessUntil: 0,
     createdAt: now,
-    lastSeenAt: now,
+    lastSeen: now,
+    lastDaily: 0,
+    banned: false,
   };
-  await kv.set(key, user);
-  return user;
+  await kv.set(key, created);
+  return created;
 }
 
-async function saveUser(user: User) {
-  await kv.set(["users", user.id], user);
+async function requireUser(req: Request): Promise<{ auth: AuthResult; user: AppUser } | Response> {
+  const auth = await authFromRequest(req);
+  if (!auth) return json({ error: "Telegram authorization failed" }, 401);
+  const user = await getOrCreateUser(auth);
+  if (user.banned) return json({ error: "Account is blocked" }, 403);
+  return { auth, user };
 }
 
-function requireAdmin(req: Request) {
-  return req.headers.get("x-admin-key") === ADMIN_KEY;
+async function requireAdmin(req: Request): Promise<{ auth: AuthResult; user: AppUser } | Response> {
+  const ctx = await requireUser(req);
+  if (ctx instanceof Response) return ctx;
+  if (!ctx.auth.isAdmin) return json({ error: "Admin only" }, 403);
+  return ctx;
 }
 
-function randomInt(min: number, max: number) {
-  return Math.floor(Math.random() * (max - min + 1)) + min;
-}
-
-// Free-play reward logic. Does not consume paid credits.
-function playGame(game: string) {
-  switch (game) {
-    case "snake": {
-      const score = randomInt(6, 45);
-      const reward = Math.min(450, score * 10);
-      return { title: "Snake Arena", score, reward, text: `Съедено шариков: ${score}` };
-    }
-    case "wheel": {
-      const rewards = [0, 20, 50, 100, 150, 250, 500];
-      const reward = rewards[randomInt(0, rewards.length - 1)];
-      return { title: "Колесо", score: reward, reward, text: reward ? `Приз: ${reward} ⭐` : "В этот раз без приза" };
-    }
-    case "tap": {
-      const score = randomInt(15, 120);
-      const reward = Math.floor(score / 3);
-      return { title: "Tap Rush", score, reward, text: `Тапов: ${score}` };
-    }
-    case "memory": {
-      const moves = randomInt(8, 26);
-      const reward = Math.max(10, 130 - moves * 4);
-      return { title: "Memory", score: moves, reward, text: `Ходов: ${moves}` };
-    }
-    default:
-      return null;
+async function readBody(req: Request) {
+  try {
+    return await req.json();
+  } catch {
+    return {};
   }
 }
 
-const APP = String.raw`<!doctype html>
-<html lang="ru">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
-<title>Nova Play</title>
-<script src="https://telegram.org/js/telegram-web-app.js"></script>
-<style>
-:root{--bg:#08111f;--card:#101c2e;--card2:#13233a;--text:#f6f8ff;--muted:#96a4b9;--accent:#6f6bff;--accent2:#ae61ff;--good:#33d17a;--bad:#ff5c72;--line:#26364d}
-*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 20% 0,#18264a 0,#08111f 38%);color:var(--text);font:15px/1.35 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;min-height:100vh}
-button,input{font:inherit}.wrap{max-width:680px;margin:auto;padding:14px 14px 88px}.top{display:flex;align-items:center;justify-content:space-between;gap:10px}.brand{font-weight:900;font-size:22px;letter-spacing:.3px}.brand span{color:#9e79ff}.avatar{width:42px;height:42px;border-radius:50%;display:grid;place-items:center;background:linear-gradient(135deg,var(--accent),var(--accent2));font-weight:900}
-.balance{margin:15px 0;padding:18px;border:1px solid var(--line);border-radius:22px;background:linear-gradient(135deg,#142642,#0e1a2d);box-shadow:0 15px 45px #0005}.balance h2{margin:0 0 5px;font-size:13px;color:var(--muted);font-weight:650}.num{font-size:32px;font-weight:900}.sub{font-size:12px;color:var(--muted);margin-top:6px}.actions{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:14px}.btn{border:0;border-radius:14px;padding:12px 13px;color:white;font-weight:800;background:linear-gradient(135deg,var(--accent),var(--accent2));cursor:pointer}.btn.secondary{background:#172943;border:1px solid var(--line)}.btn.good{background:#16663d}.btn.bad{background:#642536}.section-title{margin:21px 2px 9px;font-size:18px;font-weight:900}.games{display:grid;grid-template-columns:1fr 1fr;gap:11px}.game{position:relative;overflow:hidden;min-height:148px;border:1px solid var(--line);border-radius:20px;background:linear-gradient(145deg,#142642,#101a2c);padding:15px;cursor:pointer}.game .emoji{font-size:42px;filter:drop-shadow(0 6px 14px #0008)}.game h3{margin:10px 0 2px;font-size:17px}.game p{margin:0;color:var(--muted);font-size:12px}.tag{position:absolute;right:9px;top:9px;padding:4px 8px;border-radius:999px;background:#ffffff12;border:1px solid #ffffff1a;color:#c8d3e4;font-size:10px}.panel{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:15px;margin-top:12px}.row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 0;border-bottom:1px solid #ffffff0d}.row:last-child{border-bottom:0}.muted{color:var(--muted)}.small{font-size:12px}.nav{position:fixed;bottom:0;left:0;right:0;background:#0b1525eF;backdrop-filter:blur(16px);border-top:1px solid var(--line);padding:8px max(12px,env(safe-area-inset-left)) calc(8px + env(safe-area-inset-bottom));display:grid;grid-template-columns:repeat(4,1fr);z-index:30}.nav button{background:none;border:0;color:#a8b5c8;padding:5px;font-size:11px}.nav b{display:block;font-size:20px;margin-bottom:2px}.modal{position:fixed;inset:0;background:#000a;display:none;align-items:flex-end;z-index:100}.modal.open{display:flex}.sheet{width:100%;max-width:680px;margin:0 auto;background:#0d1829;border-radius:24px 24px 0 0;border:1px solid var(--line);padding:18px 16px calc(20px + env(safe-area-inset-bottom));max-height:86vh;overflow:auto}.sheet h2{margin:0 0 5px}.field{width:100%;margin:7px 0;padding:13px 14px;border-radius:13px;border:1px solid var(--line);background:#0a1321;color:white}.packs{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:12px 0}.pack{padding:15px;border-radius:15px;border:1px solid var(--line);background:#14243a;color:white;text-align:left}.pack b{display:block;font-size:18px}.notice{background:#43331566;border:1px solid #806320;border-radius:13px;padding:11px;font-size:12px;color:#f4d88c;margin:10px 0}.toast{position:fixed;left:50%;bottom:90px;transform:translateX(-50%);background:#101b2c;border:1px solid var(--line);padding:11px 15px;border-radius:999px;z-index:200;display:none;box-shadow:0 8px 30px #0008;white-space:nowrap}.toast.show{display:block}
-.admin{display:none}.admin.show{display:block}
-@media(min-width:600px){.modal{align-items:center}.sheet{border-radius:24px;max-height:80vh}}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <div class="top">
-    <div><div class="brand">NOVA <span>PLAY</span></div><div class="small muted" id="hello">Telegram Mini App</div></div>
-    <div class="avatar" id="avatar">N</div>
-  </div>
-
-  <div class="balance">
-    <h2>ПРИЗОВОЙ БАЛАНС</h2>
-    <div class="num"><span id="prize">0</span> ⭐</div>
-    <div class="sub">Платные кредиты: <b id="paid">0</b> • Уровень <b id="level">1</b></div>
-    <div class="actions">
-      <button class="btn" onclick="openModal('topup')">Пополнить</button>
-      <button class="btn secondary" onclick="openModal('withdraw')">Заявка на приз</button>
-    </div>
-  </div>
-
-  <div class="section-title">Игры</div>
-  <div class="games">
-    <div class="game" onclick="play('snake')"><span class="tag">FREE</span><div class="emoji">🐍</div><h3>Snake Arena</h3><p>Ешь шарики, расти и получай очки.</p></div>
-    <div class="game" onclick="play('wheel')"><span class="tag">DAILY</span><div class="emoji">🎡</div><h3>Колесо</h3><p>Быстрый ежедневный приз.</p></div>
-    <div class="game" onclick="play('tap')"><span class="tag">SKILL</span><div class="emoji">⚡</div><h3>Tap Rush</h3><p>Набери максимум за раунд.</p></div>
-    <div class="game" onclick="play('memory')"><span class="tag">SKILL</span><div class="emoji">🧠</div><h3>Memory</h3><p>Открой пары за минимум ходов.</p></div>
-  </div>
-
-  <div class="section-title">Профиль</div>
-  <div class="panel">
-    <div class="row"><span class="muted">Telegram</span><b id="username">—</b></div>
-    <div class="row"><span class="muted">XP</span><b id="xp">0</b></div>
-    <div class="row"><span class="muted">Статус</span><b>Игрок</b></div>
-  </div>
-
-  <div id="historyWrap">
-    <div class="section-title">Заявки</div>
-    <div class="panel" id="history"><div class="muted small">Пока нет заявок.</div></div>
-  </div>
-
-  <div id="admin" class="admin">
-    <div class="section-title">Админ-панель</div>
-    <div class="panel">
-      <input class="field" id="adminKey" placeholder="ADMIN_KEY">
-      <button class="btn" onclick="loadAdmin()">Загрузить заявки</button>
-    </div>
-    <div class="panel" id="adminList"><div class="muted small">Введите ключ.</div></div>
-  </div>
-</div>
-
-<div class="nav">
-  <button onclick="scrollTo({top:0,behavior:'smooth'})"><b>🏠</b>Главная</button>
-  <button onclick="document.querySelector('.games').scrollIntoView({behavior:'smooth'})"><b>🎮</b>Игры</button>
-  <button onclick="openModal('withdraw')"><b>🎁</b>Призы</button>
-  <button onclick="toggleAdmin()"><b>⚙️</b>Админ</button>
-</div>
-
-<div class="modal" id="topupModal" onclick="backdrop(event,'topup')">
-  <div class="sheet">
-    <h2>Пополнение</h2>
-    <div class="muted small">Платные кредиты используются для цифровых функций и не выводятся.</div>
-    <div class="packs">
-      <button class="pack" onclick="mockTopup(100)"><b>100 ⭐</b><span class="muted small">Demo credits</span></button>
-      <button class="pack" onclick="mockTopup(500)"><b>500 ⭐</b><span class="muted small">Demo credits</span></button>
-      <button class="pack" onclick="mockTopup(1000)"><b>1 000 ⭐</b><span class="muted small">Demo credits</span></button>
-      <button class="pack" onclick="mockTopup(5000)"><b>5 000 ⭐</b><span class="muted small">Demo credits</span></button>
-    </div>
-    <div class="notice">Сейчас это тестовое пополнение. Реальные платежи и автоматический денежный/Star cash-out в этот файл не подключены.</div>
-    <button class="btn secondary" style="width:100%" onclick="closeModal('topup')">Закрыть</button>
-  </div>
-</div>
-
-<div class="modal" id="withdrawModal" onclick="backdrop(event,'withdraw')">
-  <div class="sheet">
-    <h2>Заявка на приз</h2>
-    <div class="muted small">Заявка попадёт администратору. Автоматического перевода нет.</div>
-    <input class="field" id="wAmount" type="number" inputmode="numeric" placeholder="Количество Prize Points">
-    <input class="field" id="wDest" placeholder="@username или описание аккаунта">
-    <div class="notice">Доступны только призовые очки, полученные в бесплатных игровых режимах. Платные кредиты не выводятся.</div>
-    <button class="btn good" style="width:100%;margin:5px 0" onclick="withdraw()">Отправить заявку</button>
-    <button class="btn secondary" style="width:100%" onclick="closeModal('withdraw')">Отмена</button>
-  </div>
-</div>
-
-<div class="toast" id="toast"></div>
-
-<script>
-const tg = window.Telegram?.WebApp;
-if(tg){ tg.ready(); tg.expand(); }
-const initData = tg?.initData || "";
-let state = null;
-
-const H = () => ({ "content-type":"application/json", "x-telegram-init-data":initData });
-
-function toast(t){
-  const e=document.getElementById("toast"); e.textContent=t; e.classList.add("show");
-  setTimeout(()=>e.classList.remove("show"),2200);
+function uid(prefix: string) {
+  return `${prefix}_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 8)}`;
 }
-function openModal(n){ document.getElementById(n+"Modal").classList.add("open"); }
-function closeModal(n){ document.getElementById(n+"Modal").classList.remove("open"); }
-function backdrop(e,n){ if(e.target.id===n+"Modal") closeModal(n); }
-function toggleAdmin(){ document.getElementById("admin").classList.toggle("show"); document.getElementById("admin").scrollIntoView({behavior:"smooth"}); }
 
-async function api(path, options={}){
-  const r=await fetch(path,{...options,headers:{...H(),...(options.headers||{})}});
-  const j=await r.json();
-  if(!r.ok) throw new Error(j.error||"Ошибка");
-  return j;
+function clampInt(value: unknown, min: number, max: number) {
+  const n = Math.floor(Number(value));
+  if (!Number.isFinite(n)) return min;
+  return Math.max(min, Math.min(max, n));
 }
-function render(){
-  if(!state) return;
-  document.getElementById("prize").textContent=state.user.prizePoints.toLocaleString("ru-RU");
-  document.getElementById("paid").textContent=state.user.paidCredits.toLocaleString("ru-RU");
-  document.getElementById("level").textContent=state.user.level;
-  document.getElementById("xp").textContent=state.user.xp;
-  const uname=state.user.username ? "@"+state.user.username : "ID "+state.user.id;
-  document.getElementById("username").textContent=uname;
-  document.getElementById("hello").textContent="Привет, "+(state.user.firstName||state.user.username||"игрок");
-  document.getElementById("avatar").textContent=(state.user.firstName||state.user.username||"N")[0].toUpperCase();
-  renderHistory(state.requests||[]);
+
+function randInt(max: number) {
+  const a = new Uint32Array(1);
+  crypto.getRandomValues(a);
+  return a[0] % max;
 }
-function renderHistory(list){
-  const el=document.getElementById("history");
-  if(!list.length){ el.innerHTML='<div class="muted small">Пока нет заявок.</div>'; return; }
-  el.innerHTML=list.map(x=>'<div class="row"><div><b>'+x.amount.toLocaleString("ru-RU")+' ⭐</b><div class="small muted">'+escapeHtml(x.destination)+' • '+new Date(x.createdAt).toLocaleString("ru-RU")+'</div></div><b>'+statusName(x.status)+'</b></div>').join("");
+
+async function updateLevel(user: AppUser) {
+  user.level = Math.max(1, Math.floor(user.xp / 1000) + 1);
+  return user;
 }
-function statusName(s){ return ({pending:"⏳ На обработке",approved:"✅ Одобрено",rejected:"❌ Отклонено","paid-demo":"🎁 Выдано (demo)"})[s]||s; }
-function escapeHtml(s){ return String(s).replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;","\\"":"&quot;","'":"&#039;"}[m])); }
 
-async function refresh(){
-  try{ state=await api("/api/me"); render(); }
-  catch(e){ toast(e.message); }
+async function telegramApi(method: string, payload: Record<string, unknown>) {
+  if (!BOT_TOKEN) throw new Error("BOT_TOKEN is not configured");
+  const response = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await response.json();
+  if (!data.ok) throw new Error(data.description ?? "Telegram API error");
+  return data.result;
 }
-async function play(game){
-  try{
-    const r=await api("/api/play",{method:"POST",body:JSON.stringify({game})});
-    state.user=r.user; render();
-    tg?.HapticFeedback?.notificationOccurred("success");
-    toast(r.result.text+" • +"+r.result.reward+" ⭐");
-  }catch(e){toast(e.message)}
+
+async function handleGame(req: Request, user: AppUser) {
+  const body = await readBody(req);
+  const game = String(body.game ?? "");
+  const bet = clampInt(body.bet ?? 50, 10, 1000);
+  if (user.balanceK < bet && game !== "wheel") return json({ error: "Недостаточно K Coins" }, 400);
+
+  let win = 0;
+  let result: Record<string, unknown> = {};
+  let cost = bet;
+
+  if (game === "slots") {
+    user.balanceK -= bet;
+    const symbols = ["🍒", "💎", "7️⃣", "⭐", "🖤", "🍀"];
+    const reels = [symbols[randInt(symbols.length)], symbols[randInt(symbols.length)], symbols[randInt(symbols.length)]];
+    if (reels[0] === reels[1] && reels[1] === reels[2]) win = bet * 8;
+    else if (reels[0] === reels[1] || reels[1] === reels[2] || reels[0] === reels[2]) win = Math.floor(bet * 1.5);
+    user.balanceK += win;
+    result = { reels };
+  } else if (game === "dice") {
+    user.balanceK -= bet;
+    const dice = randInt(6) + 1;
+    if (dice === 6) win = bet * 4;
+    else if (dice >= 4) win = Math.floor(bet * 1.5);
+    user.balanceK += win;
+    result = { dice };
+  } else if (game === "mines") {
+    user.balanceK -= bet;
+    const safe = randInt(100) >= 25;
+    win = safe ? Math.floor(bet * 1.3) : 0;
+    user.balanceK += win;
+    result = { safe };
+  } else if (game === "tower") {
+    user.balanceK -= bet;
+    const climbed = randInt(100) < 62;
+    win = climbed ? Math.floor(bet * 1.55) : 0;
+    user.balanceK += win;
+    result = { climbed };
+  } else if (game === "plinko") {
+    user.balanceK -= bet;
+    const multipliers = [0, 0.5, 0.7, 1, 1, 1.2, 1.5, 2, 5];
+    const multiplier = multipliers[randInt(multipliers.length)];
+    win = Math.floor(bet * multiplier);
+    user.balanceK += win;
+    result = { multiplier };
+  } else if (game === "wheel") {
+    cost = 50;
+    if (user.balanceK < cost) return json({ error: "Нужно минимум 50 K" }, 400);
+    user.balanceK -= cost;
+    const prizes = [0, 20, 50, 80, 100, 150, 250, 500];
+    win = prizes[randInt(prizes.length)];
+    user.balanceK += win;
+    result = { prize: win };
+  } else {
+    return json({ error: "Unknown game" }, 400);
+  }
+
+  user.xp += 12 + Math.floor(cost / 20);
+  await updateLevel(user);
+  await kv.set(["user", user.id], user);
+  await kv.set(["gameLog", user.id, Date.now(), crypto.randomUUID()], {
+    game,
+    bet: cost,
+    win,
+    at: Date.now(),
+  });
+
+  return json({ ok: true, game, bet: cost, win, result, user: publicUser(user) });
 }
-async function mockTopup(amount){
-  try{
-    const r=await api("/api/mock-topup",{method:"POST",body:JSON.stringify({amount})});
-    state.user=r.user; render(); closeModal("topup"); toast("Начислено "+amount+" demo-кредитов");
-  }catch(e){toast(e.message)}
-}
-async function withdraw(){
-  const amount=Number(document.getElementById("wAmount").value);
-  const destination=document.getElementById("wDest").value.trim();
-  if(!amount||amount<100) return toast("Минимум 100 Prize Points");
-  if(destination.length<2) return toast("Укажите аккаунт");
-  try{
-    await api("/api/prize-request",{method:"POST",body:JSON.stringify({amount,destination})});
-    document.getElementById("wAmount").value="";
-    closeModal("withdraw");
-    await refresh();
-    toast("Заявка отправлена");
-  }catch(e){toast(e.message)}
-}
-async function loadAdmin(){
-  const key=document.getElementById("adminKey").value;
-  try{
-    const data=await api("/api/admin/requests",{headers:{"x-admin-key":key}});
-    const el=document.getElementById("adminList");
-    if(!data.requests.length){ el.innerHTML='<div class="muted small">Заявок нет.</div>';return;}
-    el.innerHTML=data.requests.map(x=>'<div style="padding:12px 0;border-bottom:1px solid #ffffff0d"><b>#'+x.id.slice(0,8)+' • '+x.amount.toLocaleString("ru-RU")+' ⭐</b><div class="small muted">User '+x.userId+(x.username?" @"+x.username:"")+' → '+escapeHtml(x.destination)+'</div><div class="small" style="margin:6px 0">'+statusName(x.status)+'</div><div style="display:flex;gap:6px"><button class="btn good" onclick="adminStatus(\\''+x.id+'\\',\\'approved\\')">Одобрить</button><button class="btn secondary" onclick="adminStatus(\\''+x.id+'\\',\\'paid-demo\\')">Выдано</button><button class="btn bad" onclick="adminStatus(\\''+x.id+'\\',\\'rejected\\')">Отклонить</button></div></div>').join("");
-  }catch(e){toast(e.message)}
-}
-async function adminStatus(id,status){
-  const key=document.getElementById("adminKey").value;
-  try{
-    await api("/api/admin/status",{method:"POST",headers:{"x-admin-key":key},body:JSON.stringify({id,status})});
-    await loadAdmin(); await refresh(); toast("Статус обновлён");
-  }catch(e){toast(e.message)}
-}
-refresh();
-</script>
-</body>
-</html>`;
 
-Deno.serve(async (req) => {
-  try {
-    if (req.method === "OPTIONS") return json({ ok: true });
+async function handleTelegramWebhook(req: Request) {
+  if (WEBHOOK_SECRET !== "change-me-please") {
+    const secret = req.headers.get("x-telegram-bot-api-secret-token") ?? "";
+    if (secret !== WEBHOOK_SECRET) return new Response("forbidden", { status: 403 });
+  }
 
-    const url = new URL(req.url);
+  const update = await readBody(req);
 
-    if (url.pathname === "/" && req.method === "GET") return html(APP);
-
-    if (url.pathname === "/health") return json({ ok: true, demo: DEMO_MODE });
-
-    if (url.pathname === "/api/me" && req.method === "GET") {
-      const s = await getSession(req);
-      if (!s.ok) return json({ error: s.error }, 401);
-      const user = await getOrCreateUser(s.user);
-
-      const requests: PrizeRequest[] = [];
-      for await (const e of kv.list<PrizeRequest>({ prefix: ["requestsByUser", user.id] }, { limit: 30, reverse: true })) {
-        if (e.value) requests.push(e.value);
-      }
-      return json({ user, requests, demo: !!s.demo });
-    }
-
-    if (url.pathname === "/api/play" && req.method === "POST") {
-      const s = await getSession(req);
-      if (!s.ok) return json({ error: s.error }, 401);
-      const user = await getOrCreateUser(s.user);
-      const body = await req.json().catch(() => ({}));
-      const result = playGame(String(body.game ?? ""));
-      if (!result) return json({ error: "Неизвестная игра" }, 400);
-
-      // Prize Points are generated only from free-play modes in this demo.
-      user.prizePoints += result.reward;
-      user.xp += Math.max(5, Math.floor(result.reward / 5));
-      user.level = Math.max(1, Math.floor(user.xp / 500) + 1);
-      await saveUser(user);
-
-      await kv.set(["gameLog", user.id, crypto.randomUUID()], {
-        at: new Date().toISOString(),
-        game: body.game,
-        reward: result.reward,
+  if (update.pre_checkout_query) {
+    const q = update.pre_checkout_query;
+    const parts = String(q.invoice_payload ?? "").split(":");
+    const planId = parts[1] as PlanId;
+    const userId = Number(parts[2]);
+    const plan = plans[planId];
+    const valid = parts[0] === "access" && plan && userId === Number(q.from?.id) &&
+      q.currency === "XTR" && Number(q.total_amount) === plan.stars;
+    try {
+      await telegramApi("answerPreCheckoutQuery", valid ? {
+        pre_checkout_query_id: q.id,
+        ok: true,
+      } : {
+        pre_checkout_query_id: q.id,
+        ok: false,
+        error_message: "Параметры платежа не прошли проверку.",
       });
-
-      return json({ user, result });
+    } catch (err) {
+      console.error(err);
     }
+    return json({ ok: true });
+  }
 
-    if (url.pathname === "/api/mock-topup" && req.method === "POST") {
-      if (!DEMO_MODE) return json({ error: "Demo top-up отключён" }, 403);
-      const s = await getSession(req);
-      if (!s.ok) return json({ error: s.error }, 401);
-      const user = await getOrCreateUser(s.user);
-      const body = await req.json().catch(() => ({}));
-      const amount = Number(body.amount);
-      if (![100, 500, 1000, 5000].includes(amount)) return json({ error: "Недоступный пакет" }, 400);
-
-      user.paidCredits += amount;
-      await saveUser(user);
-
-      await kv.set(["topupLog", user.id, crypto.randomUUID()], {
-        at: new Date().toISOString(),
-        amount,
-        mode: "demo",
-      });
-
-      return json({ user });
-    }
-
-    if (url.pathname === "/api/prize-request" && req.method === "POST") {
-      const s = await getSession(req);
-      if (!s.ok) return json({ error: s.error }, 401);
-      const user = await getOrCreateUser(s.user);
-      const body = await req.json().catch(() => ({}));
-
-      const amount = Math.floor(Number(body.amount));
-      const destination = String(body.destination ?? "").trim();
-
-      if (!Number.isFinite(amount) || amount < 100) return json({ error: "Минимум 100 Prize Points" }, 400);
-      if (amount > user.prizePoints) return json({ error: "Недостаточно Prize Points" }, 400);
-      if (destination.length < 2 || destination.length > 100) return json({ error: "Проверьте аккаунт назначения" }, 400);
-
-      // Deduct and lock points while request is pending.
-      user.prizePoints -= amount;
-      await saveUser(user);
-
-      const now = new Date().toISOString();
-      const item: PrizeRequest = {
-        id: crypto.randomUUID(),
-        userId: user.id,
-        username: user.username,
-        amount,
-        destination,
-        status: "pending",
-        createdAt: now,
-        updatedAt: now,
-      };
-
-      await kv.atomic()
-        .set(["requests", item.id], item)
-        .set(["requestsByUser", user.id, item.id], item)
-        .commit();
-
-      return json({ ok: true, request: item });
-    }
-
-    if (url.pathname === "/api/admin/requests" && req.method === "GET") {
-      if (!requireAdmin(req)) return json({ error: "Неверный ADMIN_KEY" }, 401);
-      const requests: PrizeRequest[] = [];
-      for await (const e of kv.list<PrizeRequest>({ prefix: ["requests"] }, { limit: 100, reverse: true })) {
-        if (e.value) requests.push(e.value);
-      }
-      requests.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-      return json({ requests });
-    }
-
-    if (url.pathname === "/api/admin/status" && req.method === "POST") {
-      if (!requireAdmin(req)) return json({ error: "Неверный ADMIN_KEY" }, 401);
-      const body = await req.json().catch(() => ({}));
-      const id = String(body.id ?? "");
-      const status = String(body.status ?? "") as PrizeRequest["status"];
-      if (!["approved", "rejected", "paid-demo"].includes(status)) return json({ error: "Неверный статус" }, 400);
-
-      const found = await kv.get<PrizeRequest>(["requests", id]);
-      if (!found.value) return json({ error: "Заявка не найдена" }, 404);
-
-      const old = found.value;
-      const updated: PrizeRequest = { ...old, status, updatedAt: new Date().toISOString() };
-
-      // If admin rejects a pending/approved request, return Prize Points to the user.
-      if (status === "rejected" && old.status !== "rejected" && old.status !== "paid-demo") {
-        const u = await kv.get<User>(["users", old.userId]);
-        if (u.value) {
-          u.value.prizePoints += old.amount;
-          await saveUser(u.value);
+  const msg = update.message;
+  const payment = msg?.successful_payment;
+  if (msg?.from?.id && payment?.currency === "XTR") {
+    const payload = String(payment.invoice_payload ?? "");
+    const parts = payload.split(":");
+    if (parts[0] === "access" && parts.length >= 4) {
+      const planId = parts[1] as PlanId;
+      const expectedUserId = Number(parts[2]);
+      const plan = plans[planId];
+      if (plan && expectedUserId === Number(msg.from.id) && Number(payment.total_amount) === plan.stars) {
+        const paymentKey = ["payment", payment.telegram_payment_charge_id] as const;
+        const alreadyProcessed = await kv.get(paymentKey);
+        if (!alreadyProcessed.value) {
+          const key = ["user", expectedUserId] as const;
+          const current = await kv.get<AppUser>(key);
+          if (current.value) {
+            const base = Math.max(Date.now(), current.value.accessUntil || 0);
+            current.value.accessUntil = base + plan.seconds * 1000;
+            await kv.atomic()
+              .set(key, current.value)
+              .set(paymentKey, {
+                userId: expectedUserId,
+                planId,
+                stars: payment.total_amount,
+                currency: payment.currency,
+                chargeId: payment.telegram_payment_charge_id,
+                at: Date.now(),
+              })
+              .commit();
+          }
         }
       }
-
-      await kv.atomic()
-        .set(["requests", id], updated)
-        .set(["requestsByUser", old.userId, id], updated)
-        .commit();
-
-      return json({ ok: true, request: updated });
     }
+  }
 
-    return json({ error: "Not found" }, 404);
+  return json({ ok: true });
+}
+
+async function router(req: Request): Promise<Response> {
+  const url = new URL(req.url);
+  const path = url.pathname;
+
+  if (req.method === "GET" && path === "/") return serveStatic("./public/index.html");
+  if (req.method === "GET" && path === "/styles.css") return serveStatic("./public/styles.css");
+  if (req.method === "GET" && path === "/app.js") return serveStatic("./public/app.js");
+  if (req.method === "GET" && path === "/health") return json({ ok: true, service: "novaplay" });
+
+  if (req.method === "POST" && path === "/telegram/webhook") return handleTelegramWebhook(req);
+
+  if (req.method === "POST" && path === "/api/auth") {
+    const auth = await authFromRequest(req);
+    if (!auth) return json({ error: "Откройте приложение через Telegram" }, 401);
+    const user = await getOrCreateUser(auth);
+    return json({ user: publicUser(user, auth.isAdmin) });
+  }
+
+  if (req.method === "GET" && path === "/api/me") {
+    const ctx = await requireUser(req);
+    if (ctx instanceof Response) return ctx;
+    const event = (await kv.get<{ blackDay: boolean }>(["config", "events"])).value ?? { blackDay: false };
+    return json({ user: publicUser(ctx.user, ctx.auth.isAdmin), event, supportUsername: SUPPORT_USERNAME });
+  }
+
+  if (req.method === "POST" && path === "/api/daily") {
+    const ctx = await requireUser(req);
+    if (ctx instanceof Response) return ctx;
+    const now = Date.now();
+    const day = 24 * 60 * 60 * 1000;
+    if (now - ctx.user.lastDaily < day) {
+      return json({ error: "Ежедневный подарок уже получен", nextAt: ctx.user.lastDaily + day }, 400);
+    }
+    const reward = 350 + randInt(250);
+    ctx.user.balanceK += reward;
+    ctx.user.lastDaily = now;
+    ctx.user.xp += 100;
+    await updateLevel(ctx.user);
+    await kv.set(["user", ctx.user.id], ctx.user);
+    return json({ ok: true, reward, user: publicUser(ctx.user, ctx.auth.isAdmin) });
+  }
+
+  if (req.method === "POST" && path === "/api/game/play") {
+    const ctx = await requireUser(req);
+    if (ctx instanceof Response) return ctx;
+    return handleGame(req, ctx.user);
+  }
+
+  if (req.method === "GET" && path === "/api/requests") {
+    const ctx = await requireUser(req);
+    if (ctx instanceof Response) return ctx;
+    const rows: GameRequest[] = [];
+    for await (const entry of kv.list<GameRequest>({ prefix: ["requestByUser", ctx.user.id] }, { reverse: true, limit: 30 })) {
+      rows.push(entry.value);
+    }
+    return json({ requests: rows });
+  }
+
+  if (req.method === "POST" && path === "/api/requests") {
+    const ctx = await requireUser(req);
+    if (ctx instanceof Response) return ctx;
+    const body = await readBody(req);
+    const amount = clampInt(body.amount, 1000, 1_000_000);
+    const comment = String(body.comment ?? "").trim().slice(0, 120);
+    if (amount < 1000) return json({ error: "Минимум 1000 K" }, 400);
+    if (amount > ctx.user.balanceK) return json({ error: "Недостаточно K Coins" }, 400);
+
+    const now = Date.now();
+    const request: GameRequest = {
+      id: uid("REQ"),
+      userId: ctx.user.id,
+      username: ctx.user.username,
+      amount,
+      comment,
+      status: "pending",
+      createdAt: now,
+      updatedAt: now,
+    };
+    ctx.user.balanceK -= amount;
+    await kv.atomic()
+      .set(["user", ctx.user.id], ctx.user)
+      .set(["request", request.id], request)
+      .set(["requestByUser", ctx.user.id, now, request.id], request)
+      .commit();
+    return json({ ok: true, request, user: publicUser(ctx.user, ctx.auth.isAdmin) });
+  }
+
+  if (req.method === "POST" && path === "/api/payments/invoice") {
+    const ctx = await requireUser(req);
+    if (ctx instanceof Response) return ctx;
+    const body = await readBody(req);
+    const planId = String(body.planId ?? "") as PlanId;
+    const plan = plans[planId];
+    if (!plan) return json({ error: "Unknown plan" }, 400);
+    try {
+      const payload = `access:${planId}:${ctx.user.id}:${crypto.randomUUID().slice(0, 12)}`;
+      const link = await telegramApi("createInvoiceLink", {
+        title: plan.title,
+        description: "Цифровой VIP-доступ NovaPlay. Внутриигровые валюты не выводятся и не обмениваются на Stars.",
+        payload,
+        currency: "XTR",
+        prices: [{ label: plan.title, amount: plan.stars }],
+      });
+      return json({ ok: true, link });
+    } catch (err) {
+      return json({ error: err instanceof Error ? err.message : "Payment error" }, 500);
+    }
+  }
+
+  if (req.method === "GET" && path === "/api/admin/dashboard") {
+    const ctx = await requireAdmin(req);
+    if (ctx instanceof Response) return ctx;
+    const users: AppUser[] = [];
+    const requests: GameRequest[] = [];
+    for await (const entry of kv.list<AppUser>({ prefix: ["user"] }, { reverse: true, limit: 80 })) users.push(entry.value);
+    for await (const entry of kv.list<GameRequest>({ prefix: ["request"] }, { reverse: true, limit: 80 })) requests.push(entry.value);
+    const event = (await kv.get<{ blackDay: boolean }>(["config", "events"])).value ?? { blackDay: false };
+    return json({ users, requests: requests.sort((a, b) => b.createdAt - a.createdAt), event });
+  }
+
+  if (req.method === "POST" && path === "/api/admin/request-status") {
+    const ctx = await requireAdmin(req);
+    if (ctx instanceof Response) return ctx;
+    const body = await readBody(req);
+    const id = String(body.id ?? "");
+    const status = String(body.status ?? "") as GameRequest["status"];
+    if (!["pending", "completed", "rejected"].includes(status)) return json({ error: "Bad status" }, 400);
+    const found = await kv.get<GameRequest>(["request", id]);
+    if (!found.value) return json({ error: "Request not found" }, 404);
+    const old = found.value;
+    const updated = { ...old, status, updatedAt: Date.now() };
+
+    // If an administrator rejects a pending simulated request, frozen K is returned.
+    if (old.status === "pending" && status === "rejected") {
+      const userEntry = await kv.get<AppUser>(["user", old.userId]);
+      if (userEntry.value) {
+        userEntry.value.balanceK += old.amount;
+        await kv.set(["user", old.userId], userEntry.value);
+      }
+    }
+    await kv.set(["request", id], updated);
+    // Update the user's history copy.
+    for await (const entry of kv.list<GameRequest>({ prefix: ["requestByUser", old.userId] })) {
+      if (entry.value.id === id) await kv.set(entry.key, updated);
+    }
+    await kv.set(["adminLog", Date.now(), crypto.randomUUID()], {
+      adminId: ctx.user.id,
+      action: "request_status",
+      requestId: id,
+      status,
+    });
+    return json({ ok: true, request: updated });
+  }
+
+  if (req.method === "POST" && path === "/api/admin/grant") {
+    const ctx = await requireAdmin(req);
+    if (ctx instanceof Response) return ctx;
+    const body = await readBody(req);
+    const userId = Number(body.userId);
+    const found = await kv.get<AppUser>(["user", userId]);
+    if (!found.value) return json({ error: "User not found" }, 404);
+    const u = found.value;
+    const deltaK = clampInt(body.k ?? 0, -100000, 100000);
+    const deltaGems = clampInt(body.gems ?? 0, -10000, 10000);
+    const deltaXp = clampInt(body.xp ?? 0, -100000, 100000);
+    const deltaBlack = clampInt(body.blackCoins ?? 0, -100000, 100000);
+    const deltaTokens = clampInt(body.tokens ?? 0, -100000, 100000);
+    u.balanceK = Math.max(0, u.balanceK + deltaK);
+    u.gems = Math.max(0, u.gems + deltaGems);
+    u.xp = Math.max(0, u.xp + deltaXp);
+    u.blackCoins = Math.max(0, u.blackCoins + deltaBlack);
+    u.tokens = Math.max(0, u.tokens + deltaTokens);
+    await updateLevel(u);
+    await kv.set(["user", userId], u);
+    await kv.set(["adminLog", Date.now(), crypto.randomUUID()], {
+      adminId: ctx.user.id,
+      action: "grant_internal_currency",
+      userId,
+      deltaK,
+      deltaGems,
+      deltaXp,
+      deltaBlack,
+      deltaTokens,
+    });
+    return json({ ok: true, user: u });
+  }
+
+  if (req.method === "POST" && path === "/api/admin/ban") {
+    const ctx = await requireAdmin(req);
+    if (ctx instanceof Response) return ctx;
+    const body = await readBody(req);
+    const userId = Number(body.userId);
+    const found = await kv.get<AppUser>(["user", userId]);
+    if (!found.value) return json({ error: "User not found" }, 404);
+    found.value.banned = Boolean(body.banned);
+    await kv.set(["user", userId], found.value);
+    return json({ ok: true });
+  }
+
+  if (req.method === "POST" && path === "/api/admin/event") {
+    const ctx = await requireAdmin(req);
+    if (ctx instanceof Response) return ctx;
+    const body = await readBody(req);
+    const event = { blackDay: Boolean(body.blackDay) };
+    await kv.set(["config", "events"], event);
+    return json({ ok: true, event });
+  }
+
+  if (req.method === "POST" && path === "/api/admin/setup-webhook") {
+    const ctx = await requireAdmin(req);
+    if (ctx instanceof Response) return ctx;
+    const body = await readBody(req);
+    const baseUrl = String(body.baseUrl ?? "").replace(/\/$/, "");
+    if (!/^https:\/\//i.test(baseUrl)) return json({ error: "HTTPS URL required" }, 400);
+    try {
+      const result = await telegramApi("setWebhook", {
+        url: `${baseUrl}/telegram/webhook`,
+        secret_token: WEBHOOK_SECRET,
+        allowed_updates: ["message", "pre_checkout_query"],
+      });
+      return json({ ok: true, result });
+    } catch (err) {
+      return json({ error: err instanceof Error ? err.message : "Webhook error" }, 500);
+    }
+  }
+
+  return json({ error: "Not found" }, 404);
+}
+
+Deno.serve({ port: Number(Deno.env.get("PORT") ?? 8000) }, async (req) => {
+  try {
+    return await router(req);
   } catch (err) {
     console.error(err);
-    return json({ error: "Server error", detail: String(err?.message ?? err) }, 500);
+    return json({ error: "Internal server error" }, 500);
   }
 });
